@@ -187,10 +187,12 @@ doctype_list_js = {
 # ----------
 
 # add methods and filters to jinja environment
-# jinja = {
-# 	"methods": "cen_crm_addons.utils.jinja_methods",
-# 	"filters": "cen_crm_addons.utils.jinja_filters"
-# }
+jinja = {
+	"methods": [
+		"cen_crm_addons.api.print_utils.qr_code_src",
+		"cen_crm_addons.api.print_utils.print_page_size",
+	]
+}
 
 # Installation
 # ------------
