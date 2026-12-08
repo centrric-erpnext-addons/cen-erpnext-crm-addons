@@ -190,7 +190,7 @@ doctype_list_js = {
 jinja = {
 	"methods": [
 		"cen_crm_addons.api.print_utils.qr_code_src",
-		"cen_crm_addons.api.print_utils.print_page_size",
+		"cen_crm_addons.api.print_utils.label_font_src",
 	]
 }
 
