@@ -1,5 +1,7 @@
 import frappe
 import json
+from frappe import _
+from frappe.utils import flt
 def sync_parent_is_bundle(doc, method=None):
     if doc.new_item_code:
         # Check if the parent item has custom_is_product_bundle = 1
@@ -11,6 +13,9 @@ def sync_parent_is_bundle(doc, method=None):
 
 @frappe.whitelist()
 def create_customized_bundle(parent_item_code, new_items_json):
+    if not any(frappe.has_permission(dt, "write") for dt in ("Opportunity", "Quotation")):
+        frappe.throw(_("You are not permitted to customize bundles."), frappe.PermissionError)
+
     items_list = json.loads(new_items_json)
     
     # Ensure Item Group exists
@@ -75,3 +80,53 @@ def create_customized_bundle(parent_item_code, new_items_json):
     new_item.add_comment("Comment", f"Customized bundle generated from **{parent_item_code}** by {frappe.session.user}")
     
     return generated_id
+
+
+@frappe.whitelist()
+def customize_bundle_on_quotation(quotation, row_name, new_items_json):
+    """
+    Put a customized copy of a bundle on a line of a draft Quotation, keeping the line's qty and rate.
+    Returns the new bundle's item code.
+    """
+    doc = frappe.get_doc("Quotation", quotation, for_update=True)
+    doc.check_permission("write")
+
+    if doc.docstatus != 0:
+        frappe.throw(_("The bundle can be customized only while the Quotation is a draft."))
+
+    row = next((d for d in doc.items if d.name == row_name), None)
+    if not row:
+        frappe.throw(_("That line is no longer in {0}. Reload and try again.").format(quotation))
+
+    old_item_code = row.item_code
+    _check_new_items(old_item_code, json.loads(new_items_json))
+    new_item_code = create_customized_bundle(old_item_code, new_items_json)
+
+    row.item_code = new_item_code
+    # Cleared so that they are filled again from the new item. Qty and rate stay.
+    for fieldname in ("item_name", "description", "item_group", "item_tax_template", "item_tax_rate"):
+        row.set(fieldname, None)
+    doc.save()
+
+    doc.add_comment(
+        "Info",
+        _("Bundle on line {0} customized: {1} replaced with {2}").format(row.idx, old_item_code, new_item_code),
+    )
+    return new_item_code
+
+
+def _check_new_items(bundle_item_code, items):
+    bundle = frappe.db.get_value("Product Bundle", {"new_item_code": bundle_item_code, "disabled": 0})
+    if not bundle:
+        frappe.throw(_("{0} is not a product bundle.").format(bundle_item_code))
+
+    if not items:
+        frappe.throw(_("Bundle cannot be empty."))
+
+    if any(flt(d.get("qty")) <= 0 for d in items):
+        frappe.throw(_("Every item in the bundle needs a quantity above zero."))
+
+    current = frappe.get_all("Product Bundle Item", filters={"parent": bundle}, fields=["item_code", "qty"])
+    as_list = lambda rows: sorted((d.get("item_code"), flt(d.get("qty"))) for d in rows)
+    if as_list(items) == as_list(current):
+        frappe.throw(_("Nothing was changed in the bundle."))
