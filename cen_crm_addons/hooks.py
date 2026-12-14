@@ -140,10 +140,15 @@ app_include_js = [
 # page_js = {"page" : "public/js/file.js"}
 
 doctype_js = {
-    "Opportunity": "public/js/opportunity.js",
+    "Opportunity": ["public/js/bundle_popup.js", "public/js/opportunity.js"],
     "Item": "public/js/item.js",
     "Payment Entry": "public/js/payment_entry.js",
-    "Quotation": ["public/js/quotation_form.js", "public/js/tax_routing.js"],
+    "Quotation": [
+        "public/js/quotation_form.js",
+        "public/js/tax_routing.js",
+        "public/js/bundle_popup.js",
+        "public/js/bundle_customize.js"
+    ],
     "Sales Order": ["public/js/sales_order_form.js", "public/js/tax_routing.js"],
     "Sales Invoice": "public/js/tax_routing.js",
     "Supplier Quotation": "public/js/purchase_tax_routing.js",
