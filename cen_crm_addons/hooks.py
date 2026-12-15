@@ -149,7 +149,12 @@ doctype_js = {
         "public/js/bundle_popup.js",
         "public/js/bundle_customize.js"
     ],
-    "Sales Order": ["public/js/sales_order_form.js", "public/js/tax_routing.js"],
+    "Sales Order": [
+        "public/js/sales_order_form.js",
+        "public/js/tax_routing.js",
+        "public/js/bundle_popup.js",
+        "public/js/bundle_customize.js"
+    ],
     "Sales Invoice": "public/js/tax_routing.js",
     "Supplier Quotation": "public/js/purchase_tax_routing.js",
     "Purchase Order": "public/js/purchase_tax_routing.js",
@@ -280,6 +285,10 @@ has_permission = {
 # override_doctype_class = {
 # 	"ToDo": "custom_app.overrides.CustomToDo"
 # }
+
+extend_doctype_class = {
+	"Sales Order": "cen_crm_addons.api.crm_bundle.CustomizedBundleSalesOrderMixin"
+}
 
 # Document Events
 # ---------------
