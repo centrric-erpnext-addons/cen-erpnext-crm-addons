@@ -1,4 +1,4 @@
-// Bundle view and customize popup, shared by Opportunity and Quotation.
+// Bundle view and customize popup, shared by Opportunity, Quotation and Sales Order.
 // on_apply(items, dialog) is optional. Without it the new bundle is put on the Opportunity row.
 
 function cen_crm_show_bundle_popup(item_code, frm, cdt, cdn, on_apply) {

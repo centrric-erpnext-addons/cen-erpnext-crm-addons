@@ -13,7 +13,7 @@ def sync_parent_is_bundle(doc, method=None):
 
 @frappe.whitelist()
 def create_customized_bundle(parent_item_code, new_items_json):
-    if not any(frappe.has_permission(dt, "write") for dt in ("Opportunity", "Quotation")):
+    if not any(frappe.has_permission(dt, "write") for dt in ("Opportunity", "Quotation", "Sales Order")):
         frappe.throw(_("You are not permitted to customize bundles."), frappe.PermissionError)
 
     items_list = json.loads(new_items_json)
@@ -88,15 +88,34 @@ def customize_bundle_on_quotation(quotation, row_name, new_items_json):
     Put a customized copy of a bundle on a line of a draft Quotation, keeping the line's qty and rate.
     Returns the new bundle's item code.
     """
-    doc = frappe.get_doc("Quotation", quotation, for_update=True)
+    return _customize_draft("Quotation", quotation, row_name, new_items_json)
+
+
+@frappe.whitelist()
+def customize_bundle_on_sales_order(sales_order, row_name, new_items_json):
+    """
+    Put a customized copy of a bundle on a line of a draft Sales Order, keeping the line's qty and rate.
+    Returns the new bundle's item code.
+    """
+    return _customize_draft("Sales Order", sales_order, row_name, new_items_json)
+
+
+def _customize_draft(doctype, name, row_name, new_items_json):
+    doc = frappe.get_doc(doctype, name, for_update=True)
     doc.check_permission("write")
 
     if doc.docstatus != 0:
-        frappe.throw(_("The bundle can be customized only while the Quotation is a draft."))
+        frappe.throw(_("The bundle can be customized only while the {0} is a draft.").format(_(doctype)))
 
     row = next((d for d in doc.items if d.name == row_name), None)
     if not row:
-        frappe.throw(_("That line is no longer in {0}. Reload and try again.").format(quotation))
+        frappe.throw(_("That line is no longer in {0}. Reload and try again.").format(name))
+
+    # ERPNext finds the ordered alternative of a Quotation by item code, so those lines must keep their item
+    if row.get("quotation_item") and any(
+        frappe.db.get_value("Quotation Item", row.quotation_item, ["is_alternative", "has_alternative_item"]) or ()
+    ):
+        frappe.throw(_("A bundle that has alternatives in the Quotation cannot be customized here."))
 
     old_item_code = row.item_code
     _check_new_items(old_item_code, json.loads(new_items_json))
@@ -130,3 +149,29 @@ def _check_new_items(bundle_item_code, items):
     as_list = lambda rows: sorted((d.get("item_code"), flt(d.get("qty"))) for d in rows)
     if as_list(items) == as_list(current):
         frappe.throw(_("Nothing was changed in the bundle."))
+
+
+class CustomizedBundleSalesOrderMixin:
+    """
+    ERPNext requires a Sales Order line to have the same item as its Quotation line.
+    A customized copy of that item's bundle is let through.
+    """
+
+    def validate_value(self, fieldname, condition, val2, doc=None, raise_exception=None):
+        if fieldname == "item_code" and condition == "=" and doc and doc.get("quotation_item"):
+            if is_customized_copy(doc.item_code, val2):
+                return
+        return super().validate_value(fieldname, condition, val2, doc, raise_exception)
+
+
+def is_customized_copy(item_code, original_item_code):
+    """Is item_code a customized copy of original_item_code, or a copy of such a copy?"""
+    seen = set()
+    while item_code and item_code not in seen:
+        seen.add(item_code)
+        item_code = frappe.db.get_value(
+            "Item", {"name": item_code, "custom_is_customized_bundle": 1}, "custom_original_bundle_item"
+        )
+        if item_code == original_item_code:
+            return True
+    return False

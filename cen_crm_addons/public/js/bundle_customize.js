@@ -1,11 +1,13 @@
-// "Customize Bundle" on a draft Quotation.
-frappe.ui.form.on("Quotation", {
-	refresh: function (frm) {
-		const rows = cen_crm_bundle_rows(frm);
-		if (rows.length) {
-			frm.add_custom_button(__("Customize Bundle"), () => cen_crm_pick_bundle_row(frm, rows));
-		}
-	},
+// "Customize Bundle" on a draft Quotation or Sales Order.
+["Quotation", "Sales Order"].forEach((doctype) => {
+	frappe.ui.form.on(doctype, {
+		refresh: function (frm) {
+			const rows = cen_crm_bundle_rows(frm);
+			if (rows.length) {
+				frm.add_custom_button(__("Customize Bundle"), () => cen_crm_pick_bundle_row(frm, rows));
+			}
+		},
+	});
 });
 
 function cen_crm_bundle_rows(frm) {
@@ -40,13 +42,15 @@ function cen_crm_pick_bundle_row(frm, rows) {
 }
 
 function cen_crm_apply_bundle(frm, row, items, dialog) {
+	const on_order = frm.doctype === "Sales Order";
+	const args = { row_name: row.name, new_items_json: JSON.stringify(items) };
+	args[on_order ? "sales_order" : "quotation"] = frm.doc.name;
+
 	frappe.call({
-		method: "cen_crm_addons.api.crm_bundle.customize_bundle_on_quotation",
-		args: {
-			quotation: frm.doc.name,
-			row_name: row.name,
-			new_items_json: JSON.stringify(items),
-		},
+		method:
+			"cen_crm_addons.api.crm_bundle." +
+			(on_order ? "customize_bundle_on_sales_order" : "customize_bundle_on_quotation"),
+		args: args,
 		freeze: true,
 		callback: function (r) {
 			if (!r.message) return;
