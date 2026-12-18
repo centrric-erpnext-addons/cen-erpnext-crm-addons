@@ -50,10 +50,16 @@ def get_columns():
 			"width": 180
 		},
 		{
-			"label": _("Total Payments Received"),
-			"fieldname": "total_payments_received",
+			"label": _("Sales Order Amount"),
+			"fieldname": "total_sales_order_payments",
 			"fieldtype": "Currency",
 			"width": 220
+		},
+		{
+			"label": _("Payments Received on Invoices"),
+			"fieldname": "total_invoice_payments",
+			"fieldtype": "Currency",
+			"width": 240
 		}
 	]
 
@@ -67,11 +73,11 @@ def get_data(filters):
 	# Quotations, Sales Orders and payments go to whoever made the sale, not to the Opportunity's assignee
 	quotation_counts = get_document_counts("Quotation", "custom_cen_branch", filters, branch_users)
 	order_counts = get_document_counts("Sales Order", "branch", filters, branch_users)
-	payments_map = get_payments(filters, branch_users)
+	order_payments_map, invoice_payments_map = get_payments(filters, branch_users)
 
 	sales_persons = get_sales_persons(
 		filters, opportunity_filters, branch_users,
-		extra_users=set(quotation_counts) | set(order_counts) | set(payments_map),
+		extra_users=set(quotation_counts) | set(order_counts) | set(order_payments_map) | set(invoice_payments_map),
 	)
 
 	for person in sales_persons:
@@ -85,7 +91,8 @@ def get_data(filters):
 		# 2. Quotations, Sales Orders and Payments made by this user in the period
 		total_quotations = quotation_counts.get(user, 0)
 		total_sales_orders = order_counts.get(user, 0)
-		total_payments = payments_map.get(user, 0)
+		total_order_payments = order_payments_map.get(user, 0)
+		total_invoice_payments = invoice_payments_map.get(user, 0)
 
 		# 3. Ratios: how far this period's opportunities got, whoever made the quotation or order
 		opp_quotations, opp_sales_orders = get_opportunity_conversion(opps)
@@ -99,7 +106,9 @@ def get_data(filters):
 			"total_quotations": total_quotations,
 			"total_sales_orders": total_sales_orders,
 			"opp_sales_orders": opp_sales_orders,
-			"total_payments_received": total_payments,
+			"total_sales_order_payments": total_order_payments,
+			"total_invoice_payments": total_invoice_payments,
+			"total_payments_received": total_order_payments + total_invoice_payments,
 			"opp_to_quotation_perc": opp_to_quotation_perc,
 			"opp_to_so_percent": opp_to_so_percent
 		})
@@ -147,12 +156,15 @@ def get_document_counts(doctype, branch_field, filters, branch_users):
 	return Counter(d.owner for d in documents)
 
 def get_payments(filters, branch_users):
-	"""Payments received in the period, credited to the user who created the order that was paid for."""
+	"""Payments received in the period, credited to the user who created the order that was paid for.
+
+	Returns two totals per user: payments made against Sales Orders, and payments made against Sales Invoices."""
 	company_condition = "AND pe.company = %(company)s" if filters.get("company") else ""
 	# An invoice payment goes back to the order it was billed from; an invoice without one, to its own creator
 	payments = frappe.db.sql(f"""
 		SELECT
 			payment.amount,
+			payment.reference_doctype,
 			COALESCE(so.owner, si.owner) AS user_id,
 			COALESCE(so.branch, si.branch) AS branch
 		FROM (
@@ -187,14 +199,15 @@ def get_payments(filters, branch_users):
 	""", filters, as_dict=True)
 
 	branch = filters.get("branch")
-	totals = {}
+	order_totals, invoice_totals = {}, {}
 	for p in payments:
 		if filters.get("sales_person") and p.user_id != filters.get("sales_person"):
 			continue
 		if branch and not in_branch(p.branch, p.user_id, branch, branch_users):
 			continue
+		totals = invoice_totals if p.reference_doctype == "Sales Invoice" else order_totals
 		totals[p.user_id] = totals.get(p.user_id, 0) + p.amount
-	return totals
+	return order_totals, invoice_totals
 
 def get_opportunity_conversion(opps):
 	"""Number of quotations and Sales Orders that came out of these opportunities."""
