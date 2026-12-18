@@ -154,10 +154,13 @@ def on_delivery_note_update(doc, method):
 
 def cancel_linked_payment_entries(doc, method=None):
     """
-    Cancel the submitted Payment Entries received against a Sales Order when it is cancelled.
+    Cancel the submitted Payment Entries received against a Sales Order when it is cancelled,
+    and remove their link to the order so the cancelled order no longer lists them.
 
     Runs on before_cancel, while the Payment Entry still references the Sales Order. ERPNext's
     own cancel step only unlinks the reference and leaves the payment submitted as an advance.
+    The cancelled Payment Entry itself is kept, with its accounting reversed, because ERPNext does
+    not allow a posted payment to be deleted. A comment on both documents records what happened.
     A Payment Entry that also settles other live documents (another Sales Order, an invoice)
     is left to ERPNext's default unlink, so the other documents keep their payment.
     """
@@ -177,17 +180,24 @@ def cancel_linked_payment_entries(doc, method=None):
             skipped.append(pe_name)
             continue
 
+        summary = _describe_payment_entry(pe)
         pe.flags.ignore_permissions = True
         pe.cancel()
-        cancelled.append(pe_name)
+        frappe.db.delete("Payment Entry Reference", {
+            "parent": pe_name,
+            "reference_doctype": "Sales Order",
+            "reference_name": doc.name,
+        })
+        pe.add_comment("Info", "Cancelled and unlinked from Sales Order {0}, which was cancelled.".format(doc.name))
+        cancelled.append(summary)
 
     if cancelled:
         # The Payment Entry cancel already reduced advance_paid in the database; keep the document in step
         # so cancelling the Sales Order does not write the old value back.
         doc.advance_paid = frappe.db.get_value("Sales Order", doc.name, "advance_paid")
-        doc.add_comment("Info", "Payment Entry cancelled along with this Sales Order: " + ", ".join(cancelled))
+        doc.add_comment("Info", "Payment Entry cancelled and unlinked along with this Sales Order: " + "; ".join(cancelled))
         frappe.msgprint(
-            frappe._("Payment Entries cancelled: {0}").format(", ".join(cancelled)), alert=True
+            frappe._("Payment Entries cancelled: {0}").format(", ".join(c.split(" ")[0] for c in cancelled)), alert=True
         )
     if skipped:
         frappe.msgprint(
@@ -196,6 +206,16 @@ def cancel_linked_payment_entries(doc, method=None):
             ),
             indicator="orange",
         )
+
+def _describe_payment_entry(payment_entry):
+    """One line that identifies a Payment Entry once it is no longer shown on the order."""
+    return "{0} ({1}, {2}, dated {3}, ref {4})".format(
+        payment_entry.name,
+        frappe.utils.fmt_money(payment_entry.paid_amount, currency=payment_entry.paid_from_account_currency),
+        payment_entry.mode_of_payment or "no mode of payment",
+        payment_entry.posting_date,
+        payment_entry.reference_no or "none",
+    )
 
 def _is_shared_with_live_documents(payment_entry, sales_order_name):
     """True if the Payment Entry allocates to anything other than this Sales Order and cancelled Sales Orders."""
