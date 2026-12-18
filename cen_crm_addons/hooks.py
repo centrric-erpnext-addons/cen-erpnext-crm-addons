@@ -287,7 +287,10 @@ has_permission = {
 # }
 
 extend_doctype_class = {
-	"Sales Order": "cen_crm_addons.api.crm_bundle.CustomizedBundleSalesOrderMixin"
+	"Sales Order": [
+		"cen_crm_addons.api.crm_bundle.CustomizedBundleSalesOrderMixin",
+		"cen_crm_addons.api.amend_attachments.AmendKeepsAttachmentsMixin",
+	]
 }
 
 # Document Events

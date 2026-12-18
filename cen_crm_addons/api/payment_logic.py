@@ -72,7 +72,9 @@ def trigger_so_payment_status_update(doc, method=None):
                 for so in linked_sos:
                     so_names.add(so)
         
-        sync_screenshot_to_sales_order(doc)
+        # Nothing is attached when a payment is cancelled; the attachment stays on the order
+        if doc.docstatus == 1:
+            sync_screenshot_to_sales_order(doc)
 
     for so_name in so_names:
         sync_payment_status(so_name)
@@ -109,25 +111,36 @@ def sync_screenshot_to_sales_order(doc):
     if not so_name:
         return
 
-    # Check if already attached to avoid duplicates
+    # Check if already attached to avoid duplicates. The same picture can be saved under /files/ or
+    # /private/files/ depending on how it was uploaded, so either path counts as already attached.
+    screenshot = doc.custom_payment_screenshot
     existing_file = frappe.db.exists("File", {
         "attached_to_doctype": "Sales Order",
         "attached_to_name": so_name,
-        "file_url": doc.custom_payment_screenshot
+        "file_url": ["in", _screenshot_url_variants(screenshot)]
     })
 
     if not existing_file:
         frappe.get_doc({
             "doctype": "File",
-            "file_url": doc.custom_payment_screenshot,
+            "file_url": screenshot,
             "attached_to_doctype": "Sales Order",
             "attached_to_name": so_name,
-            "is_private": 1
+            # Frappe rejects a file whose private flag does not match the folder in its path
+            "is_private": 1 if screenshot.startswith("/private/") else 0
         }).insert(ignore_permissions=True)
         
         # Optional: Add a comment to the SO timeline
         so_doc = frappe.get_doc("Sales Order", so_name)
         so_doc.add_comment("Attachment", "Payment screenshot synced from " + doc.name)
+
+def _screenshot_url_variants(file_url):
+    """The public and private paths of the same uploaded file."""
+    if file_url.startswith("/private/files/"):
+        return [file_url, file_url.replace("/private/files/", "/files/", 1)]
+    if file_url.startswith("/files/"):
+        return [file_url, "/private" + file_url]
+    return [file_url]
 
 def on_sales_order_update(doc, method):
     """Ensure status is correct whenever SO is saved."""
@@ -141,10 +154,13 @@ def on_delivery_note_update(doc, method):
 
 def cancel_linked_payment_entries(doc, method=None):
     """
-    Cancel the submitted Payment Entries received against a Sales Order when it is cancelled.
+    Cancel the submitted Payment Entries received against a Sales Order when it is cancelled,
+    and remove their link to the order so the cancelled order no longer lists them.
 
     Runs on before_cancel, while the Payment Entry still references the Sales Order. ERPNext's
     own cancel step only unlinks the reference and leaves the payment submitted as an advance.
+    The cancelled Payment Entry itself is kept, with its accounting reversed, because ERPNext does
+    not allow a posted payment to be deleted. A comment on both documents records what happened.
     A Payment Entry that also settles other live documents (another Sales Order, an invoice)
     is left to ERPNext's default unlink, so the other documents keep their payment.
     """
@@ -164,17 +180,24 @@ def cancel_linked_payment_entries(doc, method=None):
             skipped.append(pe_name)
             continue
 
+        summary = _describe_payment_entry(pe)
         pe.flags.ignore_permissions = True
         pe.cancel()
-        cancelled.append(pe_name)
+        frappe.db.delete("Payment Entry Reference", {
+            "parent": pe_name,
+            "reference_doctype": "Sales Order",
+            "reference_name": doc.name,
+        })
+        pe.add_comment("Info", "Cancelled and unlinked from Sales Order {0}, which was cancelled.".format(doc.name))
+        cancelled.append(summary)
 
     if cancelled:
         # The Payment Entry cancel already reduced advance_paid in the database; keep the document in step
         # so cancelling the Sales Order does not write the old value back.
         doc.advance_paid = frappe.db.get_value("Sales Order", doc.name, "advance_paid")
-        doc.add_comment("Info", "Payment Entry cancelled along with this Sales Order: " + ", ".join(cancelled))
+        doc.add_comment("Info", "Payment Entry cancelled and unlinked along with this Sales Order: " + "; ".join(cancelled))
         frappe.msgprint(
-            frappe._("Payment Entries cancelled: {0}").format(", ".join(cancelled)), alert=True
+            frappe._("Payment Entries cancelled: {0}").format(", ".join(c.split(" ")[0] for c in cancelled)), alert=True
         )
     if skipped:
         frappe.msgprint(
@@ -183,6 +206,16 @@ def cancel_linked_payment_entries(doc, method=None):
             ),
             indicator="orange",
         )
+
+def _describe_payment_entry(payment_entry):
+    """One line that identifies a Payment Entry once it is no longer shown on the order."""
+    return "{0} ({1}, {2}, dated {3}, ref {4})".format(
+        payment_entry.name,
+        frappe.utils.fmt_money(payment_entry.paid_amount, currency=payment_entry.paid_from_account_currency),
+        payment_entry.mode_of_payment or "no mode of payment",
+        payment_entry.posting_date,
+        payment_entry.reference_no or "none",
+    )
 
 def _is_shared_with_live_documents(payment_entry, sales_order_name):
     """True if the Payment Entry allocates to anything other than this Sales Order and cancelled Sales Orders."""
