@@ -72,7 +72,9 @@ def trigger_so_payment_status_update(doc, method=None):
                 for so in linked_sos:
                     so_names.add(so)
         
-        sync_screenshot_to_sales_order(doc)
+        # Nothing is attached when a payment is cancelled; the attachment stays on the order
+        if doc.docstatus == 1:
+            sync_screenshot_to_sales_order(doc)
 
     for so_name in so_names:
         sync_payment_status(so_name)
@@ -109,25 +111,36 @@ def sync_screenshot_to_sales_order(doc):
     if not so_name:
         return
 
-    # Check if already attached to avoid duplicates
+    # Check if already attached to avoid duplicates. The same picture can be saved under /files/ or
+    # /private/files/ depending on how it was uploaded, so either path counts as already attached.
+    screenshot = doc.custom_payment_screenshot
     existing_file = frappe.db.exists("File", {
         "attached_to_doctype": "Sales Order",
         "attached_to_name": so_name,
-        "file_url": doc.custom_payment_screenshot
+        "file_url": ["in", _screenshot_url_variants(screenshot)]
     })
 
     if not existing_file:
         frappe.get_doc({
             "doctype": "File",
-            "file_url": doc.custom_payment_screenshot,
+            "file_url": screenshot,
             "attached_to_doctype": "Sales Order",
             "attached_to_name": so_name,
-            "is_private": 1
+            # Frappe rejects a file whose private flag does not match the folder in its path
+            "is_private": 1 if screenshot.startswith("/private/") else 0
         }).insert(ignore_permissions=True)
         
         # Optional: Add a comment to the SO timeline
         so_doc = frappe.get_doc("Sales Order", so_name)
         so_doc.add_comment("Attachment", "Payment screenshot synced from " + doc.name)
+
+def _screenshot_url_variants(file_url):
+    """The public and private paths of the same uploaded file."""
+    if file_url.startswith("/private/files/"):
+        return [file_url, file_url.replace("/private/files/", "/files/", 1)]
+    if file_url.startswith("/files/"):
+        return [file_url, "/private" + file_url]
+    return [file_url]
 
 def on_sales_order_update(doc, method):
     """Ensure status is correct whenever SO is saved."""
