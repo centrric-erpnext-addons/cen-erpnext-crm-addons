@@ -50,12 +50,6 @@ def get_columns():
 			"width": 180
 		},
 		{
-			"label": _("Sales Order Amount"),
-			"fieldname": "total_sales_order_payments",
-			"fieldtype": "Currency",
-			"width": 220
-		},
-		{
 			"label": _("Payments Received on Invoices"),
 			"fieldname": "total_invoice_payments",
 			"fieldtype": "Currency",
@@ -70,14 +64,15 @@ def get_data(filters):
 	opportunity_filters = get_opportunity_filters(filters)
 	branch_users = get_branch_users(filters.get("branch"))
 
-	# Quotations, Sales Orders and payments go to whoever made the sale, not to the Opportunity's assignee
-	quotation_counts = get_document_counts("Quotation", "custom_cen_branch", filters, branch_users)
-	order_counts = get_document_counts("Sales Order", "branch", filters, branch_users)
-	order_payments_map, invoice_payments_map = get_payments(filters, branch_users)
+	# Quotations, Sales Orders and payments go to whoever made them; see credited_user for the exception
+	back_office = get_back_office_users()
+	quotation_counts = get_document_counts("Quotation", "custom_cen_branch", filters, branch_users, back_office)
+	order_counts = get_document_counts("Sales Order", "branch", filters, branch_users, back_office)
+	payments_map = get_payments(filters, branch_users, back_office)
 
 	sales_persons = get_sales_persons(
 		filters, opportunity_filters, branch_users,
-		extra_users=set(quotation_counts) | set(order_counts) | set(order_payments_map) | set(invoice_payments_map),
+		extra_users=set(quotation_counts) | set(order_counts) | set(payments_map),
 	)
 
 	for person in sales_persons:
@@ -88,11 +83,10 @@ def get_data(filters):
 		opps = get_user_opportunities(user, filters, opportunity_filters, branch_users)
 		total_opportunities = len(opps)
 
-		# 2. Quotations, Sales Orders and Payments made by this user in the period
+		# 2. Quotations, Sales Orders and Payments credited to this user in the period
 		total_quotations = quotation_counts.get(user, 0)
 		total_sales_orders = order_counts.get(user, 0)
-		total_order_payments = order_payments_map.get(user, 0)
-		total_invoice_payments = invoice_payments_map.get(user, 0)
+		total_invoice_payments = payments_map.get(user, 0)
 
 		# 3. Ratios: how far this period's opportunities got, whoever made the quotation or order
 		opp_quotations, opp_sales_orders = get_opportunity_conversion(opps)
@@ -106,9 +100,7 @@ def get_data(filters):
 			"total_quotations": total_quotations,
 			"total_sales_orders": total_sales_orders,
 			"opp_sales_orders": opp_sales_orders,
-			"total_sales_order_payments": total_order_payments,
 			"total_invoice_payments": total_invoice_payments,
-			"total_payments_received": total_order_payments + total_invoice_payments,
 			"opp_to_quotation_perc": opp_to_quotation_perc,
 			"opp_to_so_percent": opp_to_so_percent
 		})
@@ -137,77 +129,173 @@ def in_branch(record_branch, user, branch, branch_users):
 	# Records made before branches were rolled out have none; they belong to their user's branch
 	return record_branch == branch or (not record_branch and user in branch_users)
 
-def get_document_counts(doctype, branch_field, filters, branch_users):
-	"""Documents each user created, by their date, as the list view shows them. Cancelled ones are left out."""
+BACK_OFFICE_OWN_SHARE = 0.25
+
+def get_back_office_users():
+	"""Logins that make quotations and orders for the sales persons, not for their own opportunities.
+
+	A login is back office when fewer than a quarter of the quotations and orders it has ever made are
+	on opportunities assigned to itself. Logins with no quotations or orders at all are not."""
+	rows = frappe.db.sql("""
+		SELECT
+			doc.owner,
+			SUM(opp.custom_assigned_to = doc.owner) AS own,
+			SUM(opp.custom_assigned_to != doc.owner) AS other
+		FROM (
+			SELECT qt.owner, qt.opportunity
+			FROM `tabQuotation` qt
+			WHERE qt.docstatus < 2 AND IFNULL(qt.opportunity, '') != ''
+			UNION ALL
+			SELECT so.owner, MIN(qt.opportunity)
+			FROM `tabSales Order` so
+			JOIN `tabSales Order Item` soi ON soi.parent = so.name
+			JOIN `tabQuotation` qt ON qt.name = soi.prevdoc_docname
+			WHERE so.docstatus < 2
+			GROUP BY so.name, so.owner
+		) doc
+		JOIN `tabOpportunity` opp ON opp.name = doc.opportunity
+		WHERE IFNULL(opp.custom_assigned_to, '') != ''
+		GROUP BY doc.owner
+	""")
+	return {owner for owner, own, other in rows if (own or 0) < BACK_OFFICE_OWN_SHARE * ((own or 0) + (other or 0))}
+
+def credited_user(owner, assigned_to, back_office):
+	"""The user a quotation, order or payment is credited to.
+
+	Whoever made it, unless that login is back office (it makes them for the sales persons). Those go to
+	the sales person the opportunity is assigned to."""
+	if owner in back_office and assigned_to:
+		return assigned_to
+	return owner
+
+def is_permitted(company, branch):
+	"""Whether the logged in user's Company and Branch permissions allow a record of this company and branch.
+
+	Quotations and Sales Orders get this from get_list. Opportunities and payments are read without it,
+	so they are checked here to keep every column on the same records."""
+	permissions = frappe.permissions.get_user_permissions(frappe.session.user)
+	for doctype, value in (("Company", company), ("Branch", branch)):
+		allowed = {p.get("doc") for p in permissions.get(doctype, [])}
+		if allowed and value and value not in allowed:
+			return False
+	return True
+
+def chunks(values, size=2000):
+	values = list(values)
+	for start in range(0, len(values), size):
+		yield values[start:start + size]
+
+def get_assigned_to_for_quotations(quotation_opportunities):
+	"""{opportunity: assigned user} for the given opportunity names."""
+	assigned = {}
+	for names in chunks({o for o in quotation_opportunities if o}):
+		for row in frappe.get_all(
+			"Opportunity", filters={"name": ["in", names]}, fields=["name", "custom_assigned_to"]
+		):
+			assigned[row.name] = row.custom_assigned_to
+	return assigned
+
+def get_assigned_to_for_orders(order_names):
+	"""{Sales Order: user the opportunity it came from is assigned to}."""
+	order_opportunity = {}
+	for names in chunks(set(order_names)):
+		for order, opportunity in frappe.db.sql("""
+			SELECT soi.parent, MIN(qt.opportunity)
+			FROM `tabSales Order Item` soi
+			JOIN `tabQuotation` qt ON qt.name = soi.prevdoc_docname
+			WHERE soi.parent IN %s
+			GROUP BY soi.parent
+		""", (names,)):
+			order_opportunity[order] = opportunity
+	assigned = get_assigned_to_for_quotations(order_opportunity.values())
+	return {order: assigned.get(opportunity) for order, opportunity in order_opportunity.items()}
+
+def get_document_counts(doctype, branch_field, filters, branch_users, back_office):
+	"""Submitted documents credited to each user, by their date. Drafts and cancelled ones are left out."""
 	query_filters = [
 		["transaction_date", "between", [filters.get("from_date"), filters.get("to_date")]],
-		["docstatus", "<", 2],
+		["docstatus", "=", 1],
 	]
 	if filters.get("company"):
 		query_filters.append(["company", "=", filters.get("company")])
-	if filters.get("sales_person"):
-		query_filters.append(["owner", "=", filters.get("sales_person")])
-	documents = frappe.get_list(
-		doctype, filters=query_filters, fields=["owner", branch_field], limit_page_length=0
-	)
+	fields = ["name", "owner", branch_field] + (["opportunity"] if doctype == "Quotation" else [])
+	documents = frappe.get_list(doctype, filters=query_filters, fields=fields, limit_page_length=0)
+
+	# Only documents made by a back-office login can be credited to someone else
+	made_by_back_office = [d for d in documents if d.owner in back_office]
+	if doctype == "Quotation":
+		assigned_to = get_assigned_to_for_quotations(d.opportunity for d in made_by_back_office)
+		assigned_to = {d.name: assigned_to.get(d.opportunity) for d in made_by_back_office}
+	else:
+		assigned_to = get_assigned_to_for_orders(d.name for d in made_by_back_office)
+
 	branch = filters.get("branch")
-	if branch:
-		documents = [d for d in documents if in_branch(d.get(branch_field), d.owner, branch, branch_users)]
-	return Counter(d.owner for d in documents)
+	counts = Counter()
+	for d in documents:
+		user = credited_user(d.owner, assigned_to.get(d.name), back_office)
+		if filters.get("sales_person") and user != filters.get("sales_person"):
+			continue
+		if branch and not in_branch(d.get(branch_field), user, branch, branch_users):
+			continue
+		counts[user] += 1
+	return counts
 
-def get_payments(filters, branch_users):
-	"""Payments received in the period, credited to the user who created the order that was paid for.
+def get_payments(filters, branch_users, back_office):
+	"""Money received against Sales Invoices in the period, less refunds, per user.
 
-	Returns two totals per user: payments made against Sales Orders, and payments made against Sales Invoices."""
+	Each invoice goes to the user who made the order it was billed from."""
 	company_condition = "AND pe.company = %(company)s" if filters.get("company") else ""
 	# An invoice payment goes back to the order it was billed from; an invoice without one, to its own creator
 	payments = frappe.db.sql(f"""
 		SELECT
 			payment.amount,
-			payment.reference_doctype,
+			payment.sales_order,
 			COALESCE(so.owner, si.owner) AS user_id,
-			COALESCE(so.branch, si.branch) AS branch
+			COALESCE(so.branch, si.branch) AS branch,
+			si.company
 		FROM (
 			SELECT
-				per.allocated_amount AS amount,
-				per.reference_doctype,
+				IF(pe.payment_type = 'Pay', -ABS(per.allocated_amount), per.allocated_amount) AS amount,
 				per.reference_name,
-				CASE per.reference_doctype
-					WHEN 'Sales Order' THEN per.reference_name
-					ELSE (
-						SELECT MIN(sii.sales_order) FROM `tabSales Invoice Item` sii
-						WHERE sii.parent = per.reference_name
-					)
-				END AS sales_order
+				(
+					SELECT MIN(sii.sales_order) FROM `tabSales Invoice Item` sii
+					WHERE sii.parent = per.reference_name
+				) AS sales_order
 			FROM
 				`tabPayment Entry` pe
 			JOIN
 				`tabPayment Entry Reference` per ON pe.name = per.parent
 			WHERE
 				pe.docstatus = 1
-				AND pe.payment_type = 'Receive'
+				AND pe.party_type = 'Customer'
 				AND pe.posting_date BETWEEN %(from_date)s AND %(to_date)s
-				AND per.reference_doctype IN ('Sales Order', 'Sales Invoice')
+				AND per.reference_doctype = 'Sales Invoice'
 				{company_condition}
 		) payment
 		LEFT JOIN
 			`tabSales Order` so ON so.name = payment.sales_order
-		LEFT JOIN
-			`tabSales Invoice` si ON payment.reference_doctype = 'Sales Invoice' AND si.name = payment.reference_name
+		JOIN
+			`tabSales Invoice` si ON si.name = payment.reference_name
 		WHERE
-			payment.reference_doctype = 'Sales Order' OR si.docstatus = 1
+			si.docstatus = 1
 	""", filters, as_dict=True)
 
+	assigned_to = get_assigned_to_for_orders(
+		p.sales_order for p in payments if p.sales_order and p.user_id in back_office
+	)
+
 	branch = filters.get("branch")
-	order_totals, invoice_totals = {}, {}
+	totals = {}
 	for p in payments:
-		if filters.get("sales_person") and p.user_id != filters.get("sales_person"):
+		if not is_permitted(p.company, p.branch):
 			continue
-		if branch and not in_branch(p.branch, p.user_id, branch, branch_users):
+		user = credited_user(p.user_id, assigned_to.get(p.sales_order), back_office)
+		if filters.get("sales_person") and user != filters.get("sales_person"):
 			continue
-		totals = invoice_totals if p.reference_doctype == "Sales Invoice" else order_totals
-		totals[p.user_id] = totals.get(p.user_id, 0) + p.amount
-	return order_totals, invoice_totals
+		if branch and not in_branch(p.branch, user, branch, branch_users):
+			continue
+		totals[user] = totals.get(user, 0) + p.amount
+	return totals
 
 def get_opportunity_conversion(opps):
 	"""Number of quotations and Sales Orders that came out of these opportunities."""
@@ -215,7 +303,7 @@ def get_opportunity_conversion(opps):
 		return 0, 0
 	quotations = frappe.db.get_list("Quotation", filters={
 		"opportunity": ["in", [o.name for o in opps]],
-		"docstatus": ["<", 2]
+		"docstatus": 1
 	})
 	if not quotations:
 		return 0, 0
@@ -223,7 +311,7 @@ def get_opportunity_conversion(opps):
 		SELECT COUNT(DISTINCT parent)
 		FROM `tabSales Order Item`
 		WHERE prevdoc_docname IN %s
-		AND docstatus < 2
+		AND docstatus = 1
 	""", ([q.name for q in quotations],))[0][0] or 0
 	return len(quotations), sales_orders
 
@@ -252,7 +340,10 @@ def get_user_opportunities(user, filters, opportunity_filters, branch_users):
 			or_filters = [["custom_cen_branch", "=", branch], ["custom_cen_branch", "is", "not set"]]
 		else:
 			query_filters["custom_cen_branch"] = branch
-	return frappe.get_all("Opportunity", filters=query_filters, or_filters=or_filters)
+	opportunities = frappe.get_all(
+		"Opportunity", filters=query_filters, or_filters=or_filters, fields=["name", "company", "custom_cen_branch"]
+	)
+	return [o for o in opportunities if is_permitted(o.company, o.custom_cen_branch)]
 
 def get_sales_persons(filters, opportunity_filters, branch_users, extra_users):
 	"""Users with opportunities in the period plus extra_users. Without a company or branch, lead assignees too."""
@@ -263,14 +354,17 @@ def get_sales_persons(filters, opportunity_filters, branch_users, extra_users):
 			"custom_assigned_to": ["is", "set"],
 			**opportunity_filters,
 		},
-		fields=["custom_assigned_to", "custom_cen_branch"],
+		fields=["custom_assigned_to", "custom_cen_branch", "company"],
 	)
+	opps = [o for o in opps if is_permitted(o.company, o.custom_cen_branch)]
 	branch = filters.get("branch")
 	if branch:
 		opps = [o for o in opps if in_branch(o.custom_cen_branch, o.custom_assigned_to, branch, branch_users)]
 	users = {o.custom_assigned_to for o in opps} | set(extra_users)
 	if not (filters.get("company") or branch):
-		users |= set(frappe.get_all("Lead", filters={"custom_assigned_to": ["is", "set"]}, pluck="custom_assigned_to"))
+		users |= set(frappe.get_list(
+			"Lead", filters={"custom_assigned_to": ["is", "set"]}, pluck="custom_assigned_to", limit_page_length=0
+		))
 	if filters.get("sales_person"):
 		users &= {filters.get("sales_person")}
 	return get_users(users)
@@ -359,7 +453,7 @@ def get_report_summary(data):
 
 	total_opps = sum([d.get("total_opportunities") for d in data])
 	total_quotations = sum([d.get("total_quotations") for d in data])
-	total_payments = sum([d.get("total_payments_received") for d in data])
+	total_payments = sum([d.get("total_invoice_payments") for d in data])
 	
 	total_company_opps = sum(row.get("total_opportunities", 0) for row in data)
 	total_company_sos = sum(row.get("opp_sales_orders", 0) for row in data)
