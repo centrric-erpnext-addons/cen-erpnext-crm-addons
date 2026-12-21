@@ -13,7 +13,7 @@
  "name": "CRM Performance",
  "owner": "Administrator",
  "prepared_report": 0,
- "ref_doctype": "Lead",
+ "ref_doctype": "Sales Invoice",
  "report_name": "CRM Performance",
  "report_type": "Script Report"
 }
