@@ -8,6 +8,16 @@ from cen_crm_addons.api.payable_amount import sql_payable_amount
 
 EXCLUDED_USERS = {"Administrator", "Guest"}
 
+CRM_ORDER_LINK_SQL = """
+	SELECT
+		soi.parent AS order_name,
+		MIN(qt.opportunity) AS opportunity
+	FROM `tabSales Order Item` soi
+	JOIN `tabQuotation` qt ON qt.name = soi.prevdoc_docname
+	WHERE IFNULL(qt.opportunity, '') != ''
+	GROUP BY soi.parent
+"""
+
 CRM_INVOICE_LINK_SQL = """
 	SELECT
 		sii.parent AS invoice_name,
@@ -58,6 +68,12 @@ def get_columns():
 			"width": 150,
 		},
 		{
+			"label": _("Total Sales Order Value"),
+			"fieldname": "total_sales_order_amount",
+			"fieldtype": "Currency",
+			"width": 180,
+		},
+		{
 			"label": _("Opp to Quotation %"),
 			"fieldname": "opp_to_quotation_perc",
 			"fieldtype": "Percent",
@@ -98,7 +114,7 @@ def get_data(filters):
 
 	opps_by_user = get_opportunities_by_user(filters, branch_users, allowed)
 	quotation_counts = get_quotation_counts(filters, branch_users, allowed)
-	order_counts = get_order_counts(filters, branch_users, allowed)
+	order_counts, order_amounts = get_order_totals(filters, branch_users, allowed)
 	invoice_counts, invoice_amounts = get_invoice_totals(filters, branch_users, allowed)
 	payments_map = get_payments(filters, branch_users, allowed)
 
@@ -106,6 +122,7 @@ def get_data(filters):
 		set(opps_by_user)
 		| set(quotation_counts)
 		| set(order_counts)
+		| set(order_amounts)
 		| set(invoice_counts)
 		| set(invoice_amounts)
 		| set(payments_map)
@@ -134,6 +151,7 @@ def get_data(filters):
 				"total_opportunities": total_opportunities,
 				"total_quotations": quotation_counts.get(user, 0),
 				"total_sales_orders": order_counts.get(user, 0),
+				"total_sales_order_amount": order_amounts.get(user, 0.0),
 				"opp_sales_orders": opp_sales_orders,
 				"total_sales_invoices": invoice_counts.get(user, 0),
 				"total_sales_invoice_amount": invoice_amounts.get(user, 0.0),
@@ -254,23 +272,20 @@ def get_quotation_counts(filters, branch_users, allowed):
 	return counts
 
 
-def get_order_counts(filters, branch_users, allowed):
-	"""Submitted CRM Sales Orders in the period, credited to Opportunity.custom_assigned_to."""
+def get_order_totals(filters, branch_users, allowed):
+	"""Submitted CRM Sales Orders in the period, credited to Opportunity.custom_assigned_to.
+
+	Returns (counts_by_user, amounts_by_user)."""
 	company_condition = "AND so.company = %(company)s" if filters.get("company") else ""
 	rows = frappe.db.sql(
 		f"""
 		SELECT
 			opp.custom_assigned_to AS user_id,
 			so.company,
-			so.branch
+			so.branch,
+			{sql_payable_amount("so")} AS amount
 		FROM `tabSales Order` so
-		JOIN (
-			SELECT soi.parent AS order_name, MIN(qt.opportunity) AS opportunity
-			FROM `tabSales Order Item` soi
-			JOIN `tabQuotation` qt ON qt.name = soi.prevdoc_docname
-			WHERE IFNULL(qt.opportunity, '') != ''
-			GROUP BY soi.parent
-		) link ON link.order_name = so.name
+		JOIN ({CRM_ORDER_LINK_SQL}) link ON link.order_name = so.name
 		JOIN `tabOpportunity` opp ON opp.name = link.opportunity
 		WHERE so.docstatus = 1
 			AND so.transaction_date BETWEEN %(from_date)s AND %(to_date)s
@@ -282,10 +297,13 @@ def get_order_counts(filters, branch_users, allowed):
 	)
 
 	counts = Counter()
+	amounts = defaultdict(float)
 	for row in rows:
-		if matches_scope(row, filters, branch_users, allowed):
-			counts[row.user_id] += 1
-	return counts
+		if not matches_scope(row, filters, branch_users, allowed):
+			continue
+		counts[row.user_id] += 1
+		amounts[row.user_id] += flt(row.amount)
+	return counts, amounts
 
 
 def get_invoice_totals(filters, branch_users, allowed):
@@ -512,6 +530,7 @@ def get_report_summary(data):
 
 	total_opps = sum(d.get("total_opportunities", 0) for d in data)
 	total_quotations = sum(d.get("total_quotations", 0) for d in data)
+	total_order_amount = sum(d.get("total_sales_order_amount", 0) for d in data)
 	total_invoices = sum(d.get("total_sales_invoices", 0) for d in data)
 	total_invoice_amount = sum(d.get("total_sales_invoice_amount", 0) for d in data)
 	total_payments = sum(d.get("total_invoice_payments", 0) for d in data)
@@ -542,6 +561,12 @@ def get_report_summary(data):
 			"indicator": "Blue",
 			"label": _("Opportunity to Sales Order %"),
 			"datatype": "Percent",
+		},
+		{
+			"value": total_order_amount,
+			"indicator": "Blue",
+			"label": _("Total Sales Order Value"),
+			"datatype": "Currency",
 		},
 		{
 			"value": total_invoice_amount,
